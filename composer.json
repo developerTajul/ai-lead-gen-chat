@@ -1,0 +1,24 @@
+{
+  "name": "tajul/ai-lead-gen-chat",
+  "description": "AI Lead-Gen Chatbot WordPress plugin with OpenAI-compatible tool calling and a decoupled Lead CRM webhook.",
+  "type": "wordpress-plugin",
+  "version": "1.0.0",
+  "license": "GPL-2.0-or-later",
+  "require": {
+    "php": ">=7.4"
+  },
+  "autoload": {
+    "psr-4": {
+      "AILGC\\": "includes/"
+    },
+    "files": [
+      "includes/functions.php"
+    ]
+  },
+  "authors": [
+    {
+      "name": "Tajul Islam",
+      "email": "developer.tajul@gmail.com"
+    }
+  ]
+}
