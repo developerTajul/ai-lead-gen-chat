@@ -2,12 +2,13 @@
 
 namespace AILGC\Api;
 
+use AILGC\Session_Repository;
 use WP_Error;
 use WP_REST_Controller;
 use WP_REST_Server;
 
 /**
- * Public chat REST controller.
+ * Public chat REST controller with server-side session memory and SSE streaming.
  */
 class Chat_Controller extends WP_REST_Controller {
 
@@ -19,6 +20,13 @@ class Chat_Controller extends WP_REST_Controller {
 	protected $client;
 
 	/**
+	 * Session repository.
+	 *
+	 * @var Session_Repository
+	 */
+	protected $sessions;
+
+	/**
 	 * Whether a lead was captured during the current request.
 	 *
 	 * @var bool
@@ -26,18 +34,27 @@ class Chat_Controller extends WP_REST_Controller {
 	protected $captured_lead = false;
 
 	/**
+	 * Current session ID.
+	 *
+	 * @var string
+	 */
+	protected $current_session_id = '';
+
+	/**
 	 * Initialize the controller.
 	 *
-	 * @param LLM_Client|null $client Optional client instance.
+	 * @param LLM_Client|null         $client   Optional client instance.
+	 * @param Session_Repository|null $sessions Optional session repository.
 	 */
-	public function __construct( ?LLM_Client $client = null ) {
+	public function __construct( ?LLM_Client $client = null, ?Session_Repository $sessions = null ) {
 		$this->namespace = defined( 'AILGC_REST_NAMESPACE' ) ? AILGC_REST_NAMESPACE : 'ailgc/v1';
 		$this->rest_base = 'chat';
 		$this->client    = $client ? $client : new LLM_Client();
+		$this->sessions  = $sessions ? $sessions : new Session_Repository();
 	}
 
 	/**
-	 * Register the chat route.
+	 * Register the chat and chat-stream routes.
 	 *
 	 * @return void
 	 */
@@ -49,6 +66,19 @@ class Chat_Controller extends WP_REST_Controller {
 				[
 					'methods'             => WP_REST_Server::CREATABLE,
 					'callback'            => [ $this, 'chat' ],
+					'permission_callback' => [ $this, 'chat_permissions_check' ],
+					'args'                => $this->get_endpoint_args(),
+				],
+			]
+		);
+
+		register_rest_route(
+			$this->namespace,
+			'/chat-stream',
+			[
+				[
+					'methods'             => WP_REST_Server::CREATABLE,
+					'callback'            => [ $this, 'chat_stream' ],
 					'permission_callback' => [ $this, 'chat_permissions_check' ],
 					'args'                => $this->get_endpoint_args(),
 				],
@@ -74,14 +104,159 @@ class Chat_Controller extends WP_REST_Controller {
 	}
 
 	/**
-	 * Handle a public chat request.
+	 * Emit a single Server-Sent Event frame and flush buffers.
+	 *
+	 * @param array $payload Data to JSON encode.
+	 *
+	 * @return void
+	 */
+	protected function emit_sse( array $payload ) {
+		echo 'data: ' . wp_json_encode( $payload ) . "\n\n";
+
+		if ( ob_get_level() > 0 ) {
+			@ob_flush(); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		}
+		flush();
+	}
+
+	/**
+	 * Handle a streaming SSE chat request (/ailgc/v1/chat-stream).
+	 *
+	 * @param \WP_REST_Request $request REST request.
+	 *
+	 * @return void|WP_Error
+	 */
+	public function chat_stream( $request ) {
+		$this->captured_lead      = false;
+		$this->current_session_id = '';
+
+		$rate_limit = ailgc_check_rate_limit();
+		if ( is_wp_error( $rate_limit ) ) {
+			return $rate_limit;
+		}
+
+		$options = ailgc_get_options();
+		$api_key = isset( $options['api_key'] ) && is_scalar( $options['api_key'] ) ? trim( (string) $options['api_key'] ) : '';
+		if ( '' === $api_key ) {
+			return new WP_Error( 'ailgc_missing_api_key', __( 'The chat service is not configured yet.', 'ai-lead-gen-chat' ), [ 'status' => 503 ] );
+		}
+
+		$raw_session_id = isset( $request['session_id'] ) && is_scalar( $request['session_id'] )
+			? sanitize_text_field( (string) $request['session_id'] )
+			: '';
+
+		$session_id               = '' !== $raw_session_id ? ailgc_truncate( $raw_session_id, 64 ) : wp_generate_uuid4();
+		$this->current_session_id = $session_id;
+
+		$user_text = '';
+		if ( isset( $request['message'] ) && is_string( $request['message'] ) ) {
+			$user_text = trim( sanitize_textarea_field( $request['message'] ) );
+		}
+		$user_text = ailgc_truncate( $user_text, 2000 );
+
+		if ( '' === $user_text ) {
+			return new WP_Error( 'ailgc_messages_required', __( 'Please send at least one message.', 'ai-lead-gen-chat' ), [ 'status' => 400 ] );
+		}
+
+		$visitor_name = isset( $request['visitor_name'] ) && is_scalar( $request['visitor_name'] ) ? trim( sanitize_text_field( (string) $request['visitor_name'] ) ) : '';
+		$page_url     = isset( $request['page_url'] ) && is_scalar( $request['page_url'] ) ? ailgc_sanitize_page_url( $request['page_url'] ) : '';
+
+		$session = $this->sessions->get_or_create_session( $session_id, $visitor_name, $page_url );
+		if ( ! empty( $session['lead_captured'] ) ) {
+			$this->captured_lead = true;
+		}
+
+		$this->sessions->add_message( $session_id, 'user', $user_text );
+
+		// Prepare SSE HTTP headers and disable buffering.
+		if ( ! headers_sent() ) {
+			header( 'Content-Type: text/event-stream; charset=utf-8' );
+			header( 'Cache-Control: no-cache, no-store, must-revalidate' );
+			header( 'Connection: keep-alive' );
+			header( 'X-Accel-Buffering: no' );
+		}
+
+		while ( ob_get_level() > 0 ) {
+			@ob_end_clean(); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		}
+
+		// Tell the browser which session_id is active.
+		$this->emit_sse( [ 'type' => 'meta', 'session_id' => $session_id ] );
+
+		if ( isset( $session['status'] ) && 'human_active' === $session['status'] ) {
+			$msg = __( 'A team member is handling your conversation and will reply shortly.', 'ai-lead-gen-chat' );
+			$this->emit_sse( [ 'type' => 'token', 'content' => $msg ] );
+			$this->emit_sse( [ 'type' => 'done', 'session_id' => $session_id, 'lead_captured' => (bool) $this->captured_lead ] );
+			exit;
+		}
+
+		$history      = $this->sessions->get_recent_messages( $session_id, 10 );
+		$llm_messages = [
+			[
+				'role'    => 'system',
+				'content' => $this->build_system_prompt( $request, $session ),
+			],
+		];
+
+		if ( ! empty( $session['summary'] ) && is_string( $session['summary'] ) ) {
+			$llm_messages[] = [
+				'role'    => 'system',
+				'content' => 'Conversation summary so far: ' . trim( $session['summary'] ),
+			];
+		}
+
+		$llm_messages = array_merge( $llm_messages, $history );
+
+		$self   = $this;
+		$result = $this->client->stream_chat(
+			$llm_messages,
+			static function ( $delta ) use ( $self ) {
+				$self->emit_sse(
+					[
+						'type'    => 'token',
+						'content' => $delta,
+					]
+				);
+			}
+		);
+
+		if ( is_wp_error( $result ) ) {
+			$this->emit_sse(
+				[
+					'type'    => 'error',
+					'message' => $result->get_error_message(),
+				]
+			);
+			exit;
+		}
+
+		ailgc_increment_stat( 'total_chats' );
+
+		$full_reply = $this->sanitize_reply( (string) ( $result['content'] ?? '' ) );
+		if ( '' !== $full_reply ) {
+			$this->sessions->add_message( $session_id, 'assistant', $full_reply );
+		}
+
+		$this->emit_sse(
+			[
+				'type'          => 'done',
+				'session_id'    => $session_id,
+				'lead_captured' => (bool) $this->captured_lead,
+			]
+		);
+		exit;
+	}
+
+	/**
+	 * Handle a standard (non-streaming) public chat request.
 	 *
 	 * @param \WP_REST_Request $request REST request.
 	 *
 	 * @return \WP_REST_Response|WP_Error
 	 */
 	public function chat( $request ) {
-		$this->captured_lead = false;
+		$this->captured_lead      = false;
+		$this->current_session_id = '';
 
 		$rate_limit = ailgc_check_rate_limit();
 
@@ -90,7 +265,6 @@ class Chat_Controller extends WP_REST_Controller {
 		}
 
 		$options = ailgc_get_options();
-
 		$api_key = isset( $options['api_key'] ) && is_scalar( $options['api_key'] ) ? trim( (string) $options['api_key'] ) : '';
 
 		if ( '' === $api_key ) {
@@ -101,9 +275,26 @@ class Chat_Controller extends WP_REST_Controller {
 			);
 		}
 
-		$messages = isset( $request['messages'] ) && is_array( $request['messages'] ) ? $request['messages'] : [];
+		$raw_session_id = isset( $request['session_id'] ) && is_scalar( $request['session_id'] )
+			? sanitize_text_field( (string) $request['session_id'] )
+			: '';
 
-		if ( empty( $messages ) ) {
+		$session_id               = '' !== $raw_session_id ? ailgc_truncate( $raw_session_id, 64 ) : wp_generate_uuid4();
+		$this->current_session_id = $session_id;
+
+		$user_text = '';
+		if ( isset( $request['message'] ) && is_string( $request['message'] ) ) {
+			$user_text = trim( sanitize_textarea_field( $request['message'] ) );
+		} elseif ( isset( $request['messages'] ) && is_array( $request['messages'] ) && ! empty( $request['messages'] ) ) {
+			$last = $request['messages'][ count( $request['messages'] ) - 1 ];
+			if ( is_array( $last ) && isset( $last['role'], $last['content'] ) && 'user' === $last['role'] && is_string( $last['content'] ) ) {
+				$user_text = trim( sanitize_textarea_field( $last['content'] ) );
+			}
+		}
+
+		$user_text = ailgc_truncate( $user_text, 2000 );
+
+		if ( '' === $user_text ) {
 			return new WP_Error(
 				'ailgc_messages_required',
 				__( 'Please send at least one message.', 'ai-lead-gen-chat' ),
@@ -111,25 +302,47 @@ class Chat_Controller extends WP_REST_Controller {
 			);
 		}
 
-		$last_message = $messages[ count( $messages ) - 1 ];
+		$visitor_name = isset( $request['visitor_name'] ) && is_scalar( $request['visitor_name'] ) ? trim( sanitize_text_field( (string) $request['visitor_name'] ) ) : '';
+		$page_url     = isset( $request['page_url'] ) && is_scalar( $request['page_url'] ) ? ailgc_sanitize_page_url( $request['page_url'] ) : '';
 
-		if ( ! is_array( $last_message ) || ! isset( $last_message['role'] ) || 'user' !== $last_message['role'] ) {
-			return new WP_Error(
-				'ailgc_last_message_role',
-				__( 'The last message must be from the visitor.', 'ai-lead-gen-chat' ),
-				[ 'status' => 400 ]
-			);
+		$session = $this->sessions->get_or_create_session( $session_id, $visitor_name, $page_url );
+
+		if ( ! empty( $session['lead_captured'] ) ) {
+			$this->captured_lead = true;
 		}
 
-		$llm_messages = array_merge(
-			[
+		$this->sessions->add_message( $session_id, 'user', $user_text );
+
+		if ( isset( $session['status'] ) && 'human_active' === $session['status'] ) {
+			$response = rest_ensure_response(
 				[
-					'role'    => 'system',
-					'content' => $this->build_system_prompt( $request ),
-				],
+					'reply'         => __( 'A team member is handling your conversation and will reply shortly.', 'ai-lead-gen-chat' ),
+					'session_id'    => $session_id,
+					'lead_captured' => (bool) $this->captured_lead,
+					'status'        => 'human_active',
+				]
+			);
+			$response->header( 'Cache-Control', 'no-store, no-cache, must-revalidate, private' );
+
+			return $response;
+		}
+
+		$history      = $this->sessions->get_recent_messages( $session_id, 10 );
+		$llm_messages = [
+			[
+				'role'    => 'system',
+				'content' => $this->build_system_prompt( $request, $session ),
 			],
-			$messages
-		);
+		];
+
+		if ( ! empty( $session['summary'] ) && is_string( $session['summary'] ) ) {
+			$llm_messages[] = [
+				'role'    => 'system',
+				'content' => 'Conversation summary so far: ' . trim( $session['summary'] ),
+			];
+		}
+
+		$llm_messages = array_merge( $llm_messages, $history );
 
 		$tools = $this->get_available_tools();
 		$args  = [];
@@ -170,20 +383,14 @@ class Chat_Controller extends WP_REST_Controller {
 			];
 
 			foreach ( $tool_calls as $tool_call ) {
-				$tool_name = $tool_call['function']['name'];
-				$tool_id   = $tool_call['id'];
-				$arguments = $tool_call['function']['arguments'];
-
+				$tool_name   = $tool_call['function']['name'];
+				$tool_id     = $tool_call['id'];
+				$arguments   = $tool_call['function']['arguments'];
 				$tool_result = $this->run_tool( $tool_name, $arguments, $request );
 
-				if ( is_wp_error( $tool_result ) ) {
-					$tool_payload = [
-						'success' => false,
-						'message' => $tool_result->get_error_message(),
-					];
-				} else {
-					$tool_payload = $tool_result;
-				}
+				$tool_payload = is_wp_error( $tool_result )
+					? [ 'success' => false, 'message' => $tool_result->get_error_message() ]
+					: $tool_result;
 
 				$encoded_payload = wp_json_encode( $tool_payload );
 
@@ -215,9 +422,12 @@ class Chat_Controller extends WP_REST_Controller {
 				: __( 'Sorry, I did not catch that. Could you rephrase your message?', 'ai-lead-gen-chat' );
 		}
 
+		$this->sessions->add_message( $session_id, 'assistant', $reply );
+
 		$response = rest_ensure_response(
 			[
 				'reply'         => $reply,
+				'session_id'    => $session_id,
 				'lead_captured' => (bool) $this->captured_lead,
 			]
 		);
@@ -253,8 +463,8 @@ class Chat_Controller extends WP_REST_Controller {
 
 			$seen_ids[ $id ] = true;
 			$arguments       = isset( $function['arguments'] ) ? $function['arguments'] : '{}';
-			$arguments = is_array( $arguments ) ? wp_json_encode( $arguments ) : $arguments;
-			$arguments = is_string( $arguments ) ? $arguments : '{}';
+			$arguments       = is_array( $arguments ) ? wp_json_encode( $arguments ) : $arguments;
+			$arguments       = is_string( $arguments ) ? $arguments : '{}';
 
 			$normalized[] = [
 				'id'       => $id,
@@ -289,16 +499,21 @@ class Chat_Controller extends WP_REST_Controller {
 	 * Build the system prompt for this request.
 	 *
 	 * @param \WP_REST_Request $request REST request.
+	 * @param array            $session Current session row.
 	 *
 	 * @return string
 	 */
-	protected function build_system_prompt( $request ) {
-		$options        = ailgc_get_options();
-		$system_prompt  = isset( $options['system_prompt'] ) && is_scalar( $options['system_prompt'] ) ? (string) $options['system_prompt'] : '';
-		$webhook_url    = isset( $options['webhook_url'] ) && is_scalar( $options['webhook_url'] ) ? trim( (string) $options['webhook_url'] ) : '';
-		$visitor_name   = isset( $request['visitor_name'] ) && is_scalar( $request['visitor_name'] ) ? trim( sanitize_text_field( (string) $request['visitor_name'] ) ) : '';
-		$prompt         = str_replace( '{site_name}', get_bloginfo( 'name' ), $system_prompt );
+	protected function build_system_prompt( $request, array $session = [] ) {
+		$options       = ailgc_get_options();
+		$system_prompt = isset( $options['system_prompt'] ) && is_scalar( $options['system_prompt'] ) ? (string) $options['system_prompt'] : '';
+		$webhook_url   = isset( $options['webhook_url'] ) && is_scalar( $options['webhook_url'] ) ? trim( (string) $options['webhook_url'] ) : '';
+		$visitor_name  = isset( $request['visitor_name'] ) && is_scalar( $request['visitor_name'] ) ? trim( sanitize_text_field( (string) $request['visitor_name'] ) ) : '';
 
+		if ( '' === $visitor_name && ! empty( $session['visitor_name'] ) ) {
+			$visitor_name = (string) $session['visitor_name'];
+		}
+
+		$prompt  = str_replace( '{site_name}', get_bloginfo( 'name' ), $system_prompt );
 		$prompt .= "\n\nWebsite: " . home_url( '/' );
 
 		if ( ! empty( $request['page_url'] ) && is_scalar( $request['page_url'] ) ) {
@@ -390,6 +605,10 @@ class Chat_Controller extends WP_REST_Controller {
 
 		$this->captured_lead = true;
 
+		if ( '' !== $this->current_session_id ) {
+			$this->sessions->mark_lead_captured( $this->current_session_id );
+		}
+
 		return [
 			'success'       => true,
 			'lead_captured' => true,
@@ -418,26 +637,22 @@ class Chat_Controller extends WP_REST_Controller {
 	 */
 	protected function get_endpoint_args() {
 		return [
+			'session_id'   => [
+				'description'       => __( 'Unique conversation session ID.', 'ai-lead-gen-chat' ),
+				'type'              => 'string',
+				'required'          => false,
+				'sanitize_callback' => 'sanitize_text_field',
+			],
+			'message'      => [
+				'description'       => __( 'The latest visitor message.', 'ai-lead-gen-chat' ),
+				'type'              => 'string',
+				'required'          => false,
+				'sanitize_callback' => 'sanitize_textarea_field',
+			],
 			'messages'     => [
-				'description'       => __( 'Conversation history ending with the latest visitor message.', 'ai-lead-gen-chat' ),
+				'description'       => __( 'Legacy conversation history array.', 'ai-lead-gen-chat' ),
 				'type'              => 'array',
-				'required'          => true,
-				'minItems'          => 1,
-				'maxItems'          => 20,
-				'items'             => [
-					'type'       => 'object',
-					'properties' => [
-						'role'    => [
-							'type' => 'string',
-							'enum' => [ 'user', 'assistant' ],
-						],
-						'content' => [
-							'type' => 'string',
-						],
-					],
-					'required'   => [ 'role', 'content' ],
-				],
-				'validate_callback' => 'ailgc_validate_chat_messages',
+				'required'          => false,
 				'sanitize_callback' => 'ailgc_sanitize_chat_messages',
 			],
 			'page_url'     => [

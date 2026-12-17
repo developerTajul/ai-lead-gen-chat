@@ -5,7 +5,7 @@ namespace AILGC\Api;
 use WP_Error;
 
 /**
- * Minimal OpenAI-compatible chat completions client.
+ * OpenAI-compatible chat completions client with SSE streaming support.
  */
 class LLM_Client {
 
@@ -17,7 +17,7 @@ class LLM_Client {
 	const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
 
 	/**
-	 * Send a chat completion request.
+	 * Send a standard (non-streaming) chat completion request.
 	 *
 	 * @param array $messages OpenAI-compatible message list.
 	 * @param array $args     Optional request overrides.
@@ -61,8 +61,7 @@ class LLM_Client {
 			$body['tool_choice'] = ! empty( $args['tool_choice'] ) ? $args['tool_choice'] : 'auto';
 		}
 
-		$body = apply_filters( 'ailgc_llm_request_body', $body, $messages, $args );
-
+		$body    = apply_filters( 'ailgc_llm_request_body', $body, $messages, $args );
 		$encoded = wp_json_encode( $body );
 
 		if ( false === $encoded ) {
@@ -109,7 +108,7 @@ class LLM_Client {
 		if ( $status_code < 200 || $status_code >= 300 ) {
 			$detail = '';
 
-			if ( is_array( $decoded ) && isset( $decoded['error'] ) && is_array( $decoded['error'] ) && isset( $decoded['error']['message'] ) && is_scalar( $decoded['error']['message'] ) ) {
+			if ( is_array( $decoded ) && isset( $decoded['error']['message'] ) && is_scalar( $decoded['error']['message'] ) ) {
 				$detail = sanitize_text_field( (string) $decoded['error']['message'] );
 			}
 
@@ -161,6 +160,127 @@ class LLM_Client {
 	}
 
 	/**
+	 * Stream a chat completion request using cURL and invoke $on_token for each text chunk.
+	 *
+	 * @param array    $messages OpenAI-compatible message list.
+	 * @param callable $on_token Callback receiving (string $delta_text).
+	 * @param array    $args     Optional request overrides.
+	 *
+	 * @return array|WP_Error Returns ['content' => full_text] on success.
+	 */
+	public function stream_chat( array $messages, callable $on_token, array $args = [] ) {
+		$options = ailgc_get_options();
+		$api_key = isset( $options['api_key'] ) && is_scalar( $options['api_key'] ) ? trim( (string) $options['api_key'] ) : '';
+
+		if ( '' === $api_key ) {
+			return new WP_Error( 'ailgc_missing_api_key', __( 'The AI API key is not configured.', 'ai-lead-gen-chat' ), [ 'status' => 503 ] );
+		}
+
+		if ( ! function_exists( 'curl_init' ) ) {
+			// Fallback to non-streaming if cURL is unavailable.
+			$res = $this->chat( $messages, $args );
+			if ( is_wp_error( $res ) ) {
+				return $res;
+			}
+			$text = (string) ( $res['message']['content'] ?? '' );
+			if ( '' !== $text ) {
+				$on_token( $text );
+			}
+			return [ 'content' => $text ];
+		}
+
+		$endpoint = $this->get_endpoint( isset( $args['base_url'] ) ? $args['base_url'] : $options['api_base_url'] );
+		$model    = ! empty( $args['model'] ) && is_scalar( $args['model'] )
+			? sanitize_text_field( (string) $args['model'] )
+			: ( isset( $options['model'] ) && is_scalar( $options['model'] ) ? (string) $options['model'] : 'gpt-4o-mini' );
+
+		$body = [
+			'model'       => $model,
+			'messages'    => $messages,
+			'temperature' => isset( $args['temperature'] ) ? (float) $args['temperature'] : (float) $options['temperature'],
+			'max_tokens'  => isset( $args['max_tokens'] ) ? (int) $args['max_tokens'] : (int) $options['max_tokens'],
+			'stream'      => true,
+		];
+
+		$body    = apply_filters( 'ailgc_llm_request_body', $body, $messages, $args );
+		$encoded = wp_json_encode( $body );
+
+		if ( false === $encoded ) {
+			return new WP_Error( 'ailgc_llm_encoding_failed', __( 'The AI request could not be encoded.', 'ai-lead-gen-chat' ), [ 'status' => 500 ] );
+		}
+
+		$full_text = '';
+		$buffer    = '';
+		$timeout   = isset( $args['timeout'] ) ? max( 5, (int) $args['timeout'] ) : max( 15, (int) $options['request_timeout'] );
+
+		$ch = curl_init( $endpoint );
+		curl_setopt_array(
+			$ch,
+			[
+				CURLOPT_POST           => true,
+				CURLOPT_POSTFIELDS     => $encoded,
+				CURLOPT_HTTPHEADER     => [
+					'Authorization: Bearer ' . $api_key,
+					'Content-Type: application/json; charset=utf-8',
+					'Accept: text/event-stream',
+					'User-Agent: AI-Lead-Gen-Chat/' . ( defined( 'AILGC_VERSION' ) ? AILGC_VERSION : '1.0.0' ),
+				],
+				CURLOPT_TIMEOUT        => $timeout,
+				CURLOPT_RETURNTRANSFER => false,
+				CURLOPT_WRITEFUNCTION  => static function ( $ch_handle, $chunk ) use ( &$buffer, &$full_text, $on_token ) {
+					$buffer .= $chunk;
+
+					while ( false !== ( $pos = strpos( $buffer, "\n" ) ) ) {
+						$line   = trim( substr( $buffer, 0, $pos ) );
+						$buffer = substr( $buffer, $pos + 1 );
+
+						if ( '' === $line || 0 !== strpos( $line, 'data:' ) ) {
+							continue;
+						}
+
+						$data = trim( substr( $line, 5 ) );
+						if ( '[DONE]' === $data ) {
+							continue;
+						}
+
+						$decoded = json_decode( $data, true );
+						if ( ! is_array( $decoded ) ) {
+							continue;
+						}
+
+						$delta = $decoded['choices'][0]['delta']['content'] ?? '';
+						if ( is_string( $delta ) && '' !== $delta ) {
+							$full_text .= $delta;
+							$on_token( $delta );
+						}
+					}
+
+					return strlen( $chunk );
+				},
+			]
+		);
+
+		$ok          = curl_exec( $ch );
+		$curl_errno  = curl_errno( $ch );
+		$status_code = (int) curl_getinfo( $ch, CURLINFO_HTTP_CODE );
+		curl_close( $ch );
+
+		if ( false === $ok || 0 !== $curl_errno ) {
+			return new WP_Error( 'ailgc_llm_stream_failed', __( 'The AI stream was interrupted.', 'ai-lead-gen-chat' ), [ 'status' => 502 ] );
+		}
+
+		if ( $status_code < 200 || $status_code >= 300 ) {
+			return new WP_Error(
+				'ailgc_llm_request_failed',
+				sprintf( __( 'The AI service returned HTTP %d.', 'ai-lead-gen-chat' ), $status_code ),
+				[ 'status' => 502, 'upstream_status' => $status_code ]
+			);
+		}
+
+		return [ 'content' => $full_text ];
+	}
+
+	/**
 	 * Build the chat completions endpoint from a base URL.
 	 *
 	 * @param string $base_url API base URL.
@@ -202,8 +322,8 @@ class LLM_Client {
 					'name'        => 'capture_lead',
 					'description' => 'Save the visitor as a lead in the connected Lead CRM. Call this only after the visitor has provided their name and at least an email address or phone number. Never invent contact details. Call it at most once per visitor.',
 					'parameters'  => [
-						'type'       => 'object',
-						'properties' => [
+						'type'                 => 'object',
+						'properties'           => [
 							'name'    => [
 								'type'        => 'string',
 								'description' => 'The visitor full name.',

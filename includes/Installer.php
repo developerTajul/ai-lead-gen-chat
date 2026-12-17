@@ -5,10 +5,17 @@ namespace AILGC;
 /**
  * Installer class.
  *
- * The plugin deliberately does not create local Lead CRM tables. Captured
- * leads are delivered to the configured external CRM webhook instead.
+ * Manages default options, plugin version, and chat session memory tables.
+ * Captured leads continue to be dispatched exclusively to the external CRM webhook.
  */
 class Installer {
+
+	/**
+	 * Database schema version.
+	 *
+	 * @var string
+	 */
+	const DB_VERSION = '1.0.0';
 
 	/**
 	 * Run the installer.
@@ -17,23 +24,75 @@ class Installer {
 	 */
 	public function run() {
 		$this->add_default_options();
+		$this->create_tables();
 		$this->add_version();
 	}
 
 	/**
-	 * Add missing defaults after a plugin update.
+	 * Add missing defaults or tables after a plugin update.
 	 *
 	 * @return void
 	 */
 	public function maybe_upgrade() {
-		$installed = get_option( 'ailgc_version' );
-		$existing  = get_option( AILGC_OPTION );
+		$installed  = get_option( 'ailgc_version' );
+		$db_version = get_option( 'ailgc_db_version' );
+		$existing   = get_option( AILGC_OPTION );
 
-		if ( AILGC_VERSION === $installed && is_array( $existing ) ) {
+		if (
+			AILGC_VERSION === $installed
+			&& self::DB_VERSION === $db_version
+			&& is_array( $existing )
+		) {
 			return;
 		}
 
 		$this->run();
+	}
+
+	/**
+	 * Create custom tables for server-side session memory using dbDelta().
+	 *
+	 * @return void
+	 */
+	public function create_tables() {
+		global $wpdb;
+
+		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+
+		$charset_collate = $wpdb->get_charset_collate();
+		$sessions_table  = $wpdb->prefix . 'ailgc_sessions';
+		$messages_table  = $wpdb->prefix . 'ailgc_messages';
+
+		$sql_sessions = "CREATE TABLE {$sessions_table} (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			session_id varchar(64) NOT NULL,
+			visitor_name varchar(100) DEFAULT '',
+			page_url varchar(500) DEFAULT '',
+			status varchar(20) NOT NULL DEFAULT 'ai_active',
+			summary longtext DEFAULT NULL,
+			lead_captured tinyint(1) unsigned NOT NULL DEFAULT 0,
+			created_at datetime NOT NULL,
+			updated_at datetime NOT NULL,
+			PRIMARY KEY  (id),
+			UNIQUE KEY ailgc_sessions_sid (session_id),
+			KEY ailgc_sessions_status (status),
+			KEY ailgc_sessions_updated (updated_at)
+		) {$charset_collate};";
+
+		$sql_messages = "CREATE TABLE {$messages_table} (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			session_id varchar(64) NOT NULL,
+			role varchar(20) NOT NULL,
+			content longtext NOT NULL,
+			created_at datetime NOT NULL,
+			PRIMARY KEY  (id),
+			KEY ailgc_messages_sid_id (session_id, id)
+		) {$charset_collate};";
+
+		dbDelta( $sql_sessions );
+		dbDelta( $sql_messages );
+
+		update_option( 'ailgc_db_version', self::DB_VERSION );
 	}
 
 	/**

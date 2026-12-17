@@ -1,6 +1,9 @@
 /**
  * AI Lead-Gen Chatbot front-end widget.
  *
+ * Uses a persistent session_id in localStorage (server-side MySQL memory)
+ * and Server-Sent Events (SSE) via fetch ReadableStream for real-time replies.
+ *
  * All assistant output is rendered with textContent so model responses
  * cannot inject markup into the page.
  */
@@ -8,10 +11,10 @@
 	'use strict';
 
 	var config = window.ailgcChatConfig || {};
+	var SESSION_KEY = 'ailgc_session_id';
 
 	function start() {
 		var roots = document.querySelectorAll('[data-ailgc-chat]');
-
 		if (!roots.length) {
 			return;
 		}
@@ -21,6 +24,49 @@
 
 	function message(key, fallback) {
 		return config[key] || fallback;
+	}
+
+	function generateSessionId() {
+		if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+			return window.crypto.randomUUID();
+		}
+
+		return 'ailgc-' + Date.now() + '-' + Math.random().toString(16).slice(2, 10);
+	}
+
+	function getSessionId() {
+		try {
+			var existing = window.localStorage.getItem(SESSION_KEY);
+			if (existing) {
+				return existing;
+			}
+
+			var created = generateSessionId();
+			window.localStorage.setItem(SESSION_KEY, created);
+			return created;
+		} catch (error) {
+			return generateSessionId();
+		}
+	}
+
+	function saveSessionId(sessionId) {
+		if (!sessionId) {
+			return;
+		}
+
+		try {
+			window.localStorage.setItem(SESSION_KEY, sessionId);
+		} catch (error) {
+			// Ignore storage errors in restricted browsing modes.
+		}
+	}
+
+	function getStreamUrl() {
+		if (config.streamUrl) {
+			return config.streamUrl;
+		}
+		var base = config.restUrl || '/wp-json/ailgc/v1/chat';
+		return base.replace(/\/chat\/?$/, '/chat-stream');
 	}
 
 	function initWidget(root) {
@@ -40,8 +86,7 @@
 			return;
 		}
 
-		var history = [];
-		var maxHistory = parseInt(config.maxHistory, 10) || 20;
+		var sessionId = getSessionId();
 		var busy = false;
 		var greeted = false;
 		var open = root.getAttribute('data-open') === 'true';
@@ -66,7 +111,7 @@
 			}
 		}
 
-		function append(role, text) {
+		function appendBubble(role, text) {
 			var row = document.createElement('div');
 			var bubble = document.createElement('p');
 
@@ -77,26 +122,8 @@
 			row.appendChild(bubble);
 			log.appendChild(row);
 			log.scrollTop = log.scrollHeight;
-		}
 
-		function historySize() {
-			var total = 0;
-
-			history.forEach(function (entry) {
-				total += entry.content.length;
-			});
-
-			return total;
-		}
-
-		function trimHistory() {
-			while (history.length > 1 && (history.length > maxHistory || historySize() > 6000)) {
-				history.shift();
-			}
-
-			while (history.length && history[0].role !== 'user') {
-				history.shift();
-			}
+			return bubble;
 		}
 
 		function setOpen(next, focusInput) {
@@ -110,9 +137,8 @@
 
 			if (open && !greeted) {
 				greeted = true;
-
 				if (config.greeting) {
-					append('assistant', config.greeting);
+					appendBubble('assistant', config.greeting);
 				}
 			}
 
@@ -123,35 +149,64 @@
 			}
 		}
 
-		function requestChat(payload) {
-			var headers = {
-				'Content-Type': 'application/json',
-				'Accept': 'application/json'
-			};
-
-			return fetch(config.restUrl || '/wp-json/ailgc/v1/chat', {
+		function requestStream(payload, onEvent) {
+			return fetch(getStreamUrl(), {
 				method: 'POST',
 				credentials: 'same-origin',
-				headers: headers,
+				headers: {
+					'Content-Type': 'application/json',
+					'Accept': 'text/event-stream'
+				},
 				body: JSON.stringify(payload)
 			}).then(function (response) {
-				return response.text().then(function (raw) {
-					var body = {};
-
-					try {
-						body = raw ? JSON.parse(raw) : {};
-					} catch (error) {
-						body = {};
-					}
-
-					if (!response.ok) {
+				if (!response.ok || !response.body) {
+					return response.text().then(function (raw) {
+						var body = {};
+						try {
+							body = raw ? JSON.parse(raw) : {};
+						} catch (e) {}
 						var failure = new Error(body.message || message('errorMessage', 'Sorry, something went wrong.'));
 						failure.status = response.status;
 						throw failure;
-					}
+					});
+				}
 
-					return body;
-				});
+				var reader = response.body.getReader();
+				var decoder = new TextDecoder('utf-8');
+				var buffer = '';
+
+				function readLoop() {
+					return reader.read().then(function (result) {
+						if (result.done) {
+							return;
+						}
+
+						buffer += decoder.decode(result.value, { stream: true });
+						var parts = buffer.split('\n\n');
+						buffer = parts.pop() || '';
+
+						parts.forEach(function (part) {
+							var line = part.trim();
+							if (line.indexOf('data:') !== 0) {
+								return;
+							}
+
+							var jsonStr = line.slice(5).trim();
+							if (!jsonStr) {
+								return;
+							}
+
+							try {
+								var evt = JSON.parse(jsonStr);
+								onEvent(evt);
+							} catch (e) {}
+						});
+
+						return readLoop();
+					});
+				}
+
+				return readLoop();
 			});
 		}
 
@@ -185,75 +240,62 @@
 			text = text.slice(0, 2000);
 			input.value = '';
 			setStatus('', false);
-			append('user', text);
-			history.push({ role: 'user', content: text });
-			trimHistory();
+			appendBubble('user', text);
+			var assistantBubble = appendBubble('assistant', '...');
+			var startedText = false;
 			setBusy(true);
 
-			requestChat({
-				messages: history.slice(),
-				visitor_name: visitorName,
-				page_url: window.location.href.split(/[?#]/)[0],
-				consent: sendingConsent
-			}).then(function (body) {
-				if (visitorRow) {
-					visitorRow.hidden = true;
-				}
-
-				var reply = body && typeof body.reply === 'string' ? body.reply : '';
-
-				if (!reply && body && body.lead_captured) {
-					reply = message('leadSavedMessage', 'Your details have been saved.');
-				}
-
-				if (!reply) {
-					setStatus(message('errorMessage', 'Sorry, something went wrong.'), true);
-
-					if (history.length && history[history.length - 1].role === 'user') {
-						history.pop();
+			requestStream(
+				{
+					session_id: sessionId,
+					message: text,
+					visitor_name: visitorName,
+					page_url: window.location.href.split(/[?#]/)[0],
+					consent: sendingConsent
+				},
+				function (evt) {
+					if (!evt || !evt.type) {
+						return;
 					}
 
-					if (log.lastElementChild && log.lastElementChild.classList.contains('ailgc-chat__message--user')) {
-						log.removeChild(log.lastElementChild);
+					if (evt.type === 'meta' && evt.session_id) {
+						sessionId = evt.session_id;
+						saveSessionId(sessionId);
+						if (visitorRow) {
+							visitorRow.hidden = true;
+						}
+					} else if (evt.type === 'token' && typeof evt.content === 'string') {
+						if (!startedText) {
+							startedText = true;
+							assistantBubble.textContent = '';
+						}
+						assistantBubble.textContent += evt.content;
+						log.scrollTop = log.scrollHeight;
+					} else if (evt.type === 'error') {
+						setStatus(evt.message || message('errorMessage', 'Sorry, something went wrong.'), true);
+						if (!startedText && assistantBubble.parentNode) {
+							log.removeChild(assistantBubble.parentNode);
+						}
+					} else if (evt.type === 'done') {
+						if (evt.session_id) {
+							sessionId = evt.session_id;
+							saveSessionId(sessionId);
+						}
+						if (evt.lead_captured) {
+							setStatus(message('leadSavedMessage', 'Your details have been saved.'), false);
+						}
 					}
-
-					if (!input.value) {
-						input.value = text;
-					}
-
-					return;
 				}
-
-				append('assistant', reply);
-				history.push({ role: 'assistant', content: reply });
-				trimHistory();
-
-				if (body.lead_captured) {
-					setStatus(message('leadSavedMessage', 'Your details have been saved.'), false);
-				}
-			}, function (error) {
+			).catch(function (error) {
 				var textError = error && error.message ? error.message : message('errorMessage', 'Sorry, something went wrong.');
-
 				if (error && error.status === 429) {
 					textError = message('rateLimitMessage', 'You are sending messages too quickly.');
 				}
-
 				setStatus(textError, true);
-
-				if (history.length && history[history.length - 1].role === 'user') {
-					history.pop();
-				}
-
-				if (log.lastElementChild && log.lastElementChild.classList.contains('ailgc-chat__message--user')) {
-					log.removeChild(log.lastElementChild);
-				}
-
-				if (!input.value) {
-					input.value = text;
+				if (!startedText && assistantBubble.parentNode) {
+					log.removeChild(assistantBubble.parentNode);
 				}
 			}).then(function () {
-				setBusy(false);
-			}, function () {
 				setBusy(false);
 			});
 		}
