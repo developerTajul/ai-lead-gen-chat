@@ -31,6 +31,12 @@ function ailgc_get_default_options() {
 		'widget_position' => 'bottom-right',
 		'require_consent' => 1,
 		'consent_text'    => 'I agree to be contacted about my enquiry and understand my details will be shared with the site team.',
+		'rag_post_types'  => [ 'page', 'post' ],
+		'rag_post_ids'    => [],
+		'rag_faq_text'    => '',
+		'rag_json_text'   => '',
+		'rag_gdoc_url'    => '',
+		'rag_pdf_ids'     => [],
 		'webhook_url'     => '',
 		'webhook_secret'  => '',
 		'webhook_timeout' => 15,
@@ -260,6 +266,69 @@ function ailgc_sanitize_options( $input ) {
 		$output['widget_position'] = in_array( $position, $positions, true ) ? $position : $defaults['widget_position'];
 	}
 
+	// RAG selective indexing: post types.
+	$allowed_post_types = [ 'page', 'post' ];
+	if ( isset( $input['rag_post_types'] ) && is_array( $input['rag_post_types'] ) ) {
+		$sanitized_types          = array_map( 'sanitize_key', $input['rag_post_types'] );
+		$output['rag_post_types'] = array_values( array_intersect( $allowed_post_types, $sanitized_types ) );
+	} else {
+		$output['rag_post_types'] = [];
+	}
+
+	// RAG selective indexing: specific post IDs.
+	if ( isset( $input['rag_post_ids'] ) && is_array( $input['rag_post_ids'] ) ) {
+		$output['rag_post_ids'] = array_values( array_unique( array_filter( array_map( 'absint', $input['rag_post_ids'] ) ) ) );
+	} else {
+		$output['rag_post_ids'] = [];
+	}
+
+	// RAG Multi-Source: FAQ plain text.
+	if ( isset( $input['rag_faq_text'] ) && is_scalar( $input['rag_faq_text'] ) ) {
+		$output['rag_faq_text'] = sanitize_textarea_field( (string) $input['rag_faq_text'] );
+	}
+
+	// RAG Multi-Source: JSON payload.
+	if ( isset( $input['rag_json_text'] ) && is_scalar( $input['rag_json_text'] ) ) {
+		$raw_json = trim( (string) $input['rag_json_text'] );
+		if ( '' === $raw_json ) {
+			$output['rag_json_text'] = '';
+		} else {
+			json_decode( $raw_json, true );
+			if ( JSON_ERROR_NONE === json_last_error() ) {
+				$output['rag_json_text'] = $raw_json;
+			} elseif ( function_exists( 'add_settings_error' ) ) {
+				add_settings_error(
+					'ailgc_settings',
+					'ailgc_rag_json_text',
+					sprintf(
+						/* translators: %s: JSON error message. */
+						__( 'The RAG JSON data is invalid: %s', 'ai-lead-gen-chat' ),
+						json_last_error_msg()
+					)
+				);
+			}
+		}
+	}
+
+	// RAG Multi-Source: Google Doc URL or Document ID.
+	if ( isset( $input['rag_gdoc_url'] ) && is_scalar( $input['rag_gdoc_url'] ) ) {
+		$raw_gdoc = trim( (string) $input['rag_gdoc_url'] );
+		if ( '' === $raw_gdoc ) {
+			$output['rag_gdoc_url'] = '';
+		} elseif ( filter_var( $raw_gdoc, FILTER_VALIDATE_URL ) ) {
+			$output['rag_gdoc_url'] = esc_url_raw( $raw_gdoc, [ 'http', 'https' ] );
+		} else {
+			$output['rag_gdoc_url'] = sanitize_text_field( $raw_gdoc );
+		}
+	}
+
+	// RAG Multi-Source: Multiple PDF Media Library attachment IDs.
+	if ( isset( $input['rag_pdf_ids'] ) && is_array( $input['rag_pdf_ids'] ) ) {
+		$output['rag_pdf_ids'] = array_values( array_unique( array_filter( array_map( 'absint', $input['rag_pdf_ids'] ) ) ) );
+	} else {
+		$output['rag_pdf_ids'] = [];
+	}
+
 	foreach ( [ 'api_key', 'webhook_secret' ] as $secret_key ) {
 		if ( ! empty( $input[ $secret_key . '_clear' ] ) && is_scalar( $input[ $secret_key . '_clear' ] ) ) {
 			$output[ $secret_key ] = '';
@@ -314,7 +383,7 @@ function ailgc_sanitize_options( $input ) {
 	}
 
 	if ( isset( $input['rate_limit'] ) && is_scalar( $input['rate_limit'] ) && is_numeric( trim( (string) $input['rate_limit'] ) ) ) {
-		$output['rate_limit'] = min( 1000, max( 1, absint( $input['rate_limit'] ) ) );
+		$output['rate_limit'] = min( 1000, max( 0, absint( $input['rate_limit'] ) ) );
 	}
 
 	if ( isset( $input['rate_window'] ) && is_scalar( $input['rate_window'] ) && is_numeric( trim( (string) $input['rate_window'] ) ) ) {

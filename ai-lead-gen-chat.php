@@ -146,6 +146,10 @@ final class AI_Lead_Gen_Chat {
 
 		new AILGC\Assets();
 		new AILGC\API();
+		
+		( new AILGC\Knowledge_Indexer() )->register_hooks();
+
+	
 
 		if ( is_admin() ) {
 			new AILGC\Admin();

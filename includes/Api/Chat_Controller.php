@@ -2,13 +2,14 @@
 
 namespace AILGC\Api;
 
+use AILGC\Knowledge_Repository;
 use AILGC\Session_Repository;
 use WP_Error;
 use WP_REST_Controller;
 use WP_REST_Server;
 
 /**
- * Public chat REST controller with server-side session memory and SSE streaming.
+ * Public chat REST controller with server-side session memory, SSE streaming, and RAG grounding.
  */
 class Chat_Controller extends WP_REST_Controller {
 
@@ -27,6 +28,13 @@ class Chat_Controller extends WP_REST_Controller {
 	protected $sessions;
 
 	/**
+	 * Knowledge repository for RAG retrieval.
+	 *
+	 * @var Knowledge_Repository
+	 */
+	protected $knowledge;
+
+	/**
 	 * Whether a lead was captured during the current request.
 	 *
 	 * @var bool
@@ -43,14 +51,20 @@ class Chat_Controller extends WP_REST_Controller {
 	/**
 	 * Initialize the controller.
 	 *
-	 * @param LLM_Client|null         $client   Optional client instance.
-	 * @param Session_Repository|null $sessions Optional session repository.
+	 * @param LLM_Client|null           $client    Optional client instance.
+	 * @param Session_Repository|null   $sessions  Optional session repository.
+	 * @param Knowledge_Repository|null $knowledge Optional knowledge repository.
 	 */
-	public function __construct( ?LLM_Client $client = null, ?Session_Repository $sessions = null ) {
+	public function __construct(
+		?LLM_Client $client = null,
+		?Session_Repository $sessions = null,
+		?Knowledge_Repository $knowledge = null
+	) {
 		$this->namespace = defined( 'AILGC_REST_NAMESPACE' ) ? AILGC_REST_NAMESPACE : 'ailgc/v1';
 		$this->rest_base = 'chat';
 		$this->client    = $client ? $client : new LLM_Client();
 		$this->sessions  = $sessions ? $sessions : new Session_Repository();
+		$this->knowledge = $knowledge ? $knowledge : new Knowledge_Repository();
 	}
 
 	/**
@@ -101,6 +115,41 @@ class Chat_Controller extends WP_REST_Controller {
 		}
 
 		return true;
+	}
+
+	/**
+	 * Retrieve relevant RAG context chunks for a user query.
+	 *
+	 * @param string $query Latest visitor message.
+	 * @param int    $top_k Max chunks to return.
+	 *
+	 * @return string Plain text context block or empty string.
+	 */
+	protected function get_rag_context( string $query, int $top_k = 3 ): string {
+		$query = trim( $query );
+		if ( '' === $query ) {
+			return '';
+		}
+
+		$vector = $this->client->create_embedding( $query );
+		if ( is_wp_error( $vector ) ) {
+			return '';
+		}
+
+		$matches = $this->knowledge->search( $vector, $top_k, 0.25 );
+		if ( empty( $matches ) ) {
+			return '';
+		}
+
+		$parts = [];
+		foreach ( $matches as $match ) {
+			$text = trim( (string) ( $match['chunk_text'] ?? '' ) );
+			if ( '' !== $text ) {
+				$parts[] = $text;
+			}
+		}
+
+		return implode( "\n\n---\n\n", $parts );
 	}
 
 	/**
@@ -168,7 +217,6 @@ class Chat_Controller extends WP_REST_Controller {
 
 		$this->sessions->add_message( $session_id, 'user', $user_text );
 
-		// Prepare SSE HTTP headers and disable buffering.
 		if ( ! headers_sent() ) {
 			header( 'Content-Type: text/event-stream; charset=utf-8' );
 			header( 'Cache-Control: no-cache, no-store, must-revalidate' );
@@ -180,7 +228,6 @@ class Chat_Controller extends WP_REST_Controller {
 			@ob_end_clean(); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
 		}
 
-		// Tell the browser which session_id is active.
 		$this->emit_sse( [ 'type' => 'meta', 'session_id' => $session_id ] );
 
 		if ( isset( $session['status'] ) && 'human_active' === $session['status'] ) {
@@ -191,10 +238,11 @@ class Chat_Controller extends WP_REST_Controller {
 		}
 
 		$history      = $this->sessions->get_recent_messages( $session_id, 10 );
+		$rag_context  = $this->get_rag_context( $user_text );
 		$llm_messages = [
 			[
 				'role'    => 'system',
-				'content' => $this->build_system_prompt( $request, $session ),
+				'content' => $this->build_system_prompt( $request, $session, $rag_context ),
 			],
 		];
 
@@ -328,10 +376,11 @@ class Chat_Controller extends WP_REST_Controller {
 		}
 
 		$history      = $this->sessions->get_recent_messages( $session_id, 10 );
+		$rag_context  = $this->get_rag_context( $user_text );
 		$llm_messages = [
 			[
 				'role'    => 'system',
-				'content' => $this->build_system_prompt( $request, $session ),
+				'content' => $this->build_system_prompt( $request, $session, $rag_context ),
 			],
 		];
 
@@ -496,14 +545,15 @@ class Chat_Controller extends WP_REST_Controller {
 	}
 
 	/**
-	 * Build the system prompt for this request.
+	 * Build the system prompt for this request (with optional RAG <context>).
 	 *
-	 * @param \WP_REST_Request $request REST request.
-	 * @param array            $session Current session row.
+	 * @param \WP_REST_Request $request     REST request.
+	 * @param array            $session     Current session row.
+	 * @param string           $rag_context Retrieved knowledge base context.
 	 *
 	 * @return string
 	 */
-	protected function build_system_prompt( $request, array $session = [] ) {
+	protected function build_system_prompt( $request, array $session = [], string $rag_context = '' ) {
 		$options       = ailgc_get_options();
 		$system_prompt = isset( $options['system_prompt'] ) && is_scalar( $options['system_prompt'] ) ? (string) $options['system_prompt'] : '';
 		$webhook_url   = isset( $options['webhook_url'] ) && is_scalar( $options['webhook_url'] ) ? trim( (string) $options['webhook_url'] ) : '';
@@ -527,6 +577,10 @@ class Chat_Controller extends WP_REST_Controller {
 		if ( '' !== $visitor_name ) {
 			$visitor_name = ailgc_truncate( $visitor_name, 100 );
 			$prompt .= "\nVisitor name: " . $visitor_name . ' (Address them by name; do not ask for their name again.)';
+		}
+
+		if ( '' !== $rag_context ) {
+			$prompt .= "\n\nUse the following verified website information to answer the visitor's question accurately. If the answer is not in this context, say you do not have that specific detail and offer to connect them with the team.\n<context>\n" . $rag_context . "\n</context>";
 		}
 
 		if ( '' === $webhook_url ) {

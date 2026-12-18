@@ -326,6 +326,95 @@
 			});
 		}
 
+		var ragTypeBoxes = document.querySelectorAll('input[name$="[rag_post_types][]"]');
+		var ragPostList = document.getElementById('ailgc-rag-posts-list');
+
+		if (ragTypeBoxes.length && ragPostList) {
+			var syncRagPostList = function () {
+				var enabledTypes = {};
+				Array.prototype.forEach.call(ragTypeBoxes, function (box) {
+					if (box.checked) {
+						enabledTypes[box.value] = true;
+					}
+				});
+
+				var labels = ragPostList.querySelectorAll('[data-rag-post-type]');
+				Array.prototype.forEach.call(labels, function (label) {
+					var type = label.getAttribute('data-rag-post-type');
+					var show = !!enabledTypes[type];
+					label.style.display = show ? 'block' : 'none';
+					var cb = label.querySelector('input[type="checkbox"]');
+					if (cb) {
+						cb.disabled = !show;
+						if (!show) {
+							cb.checked = false;
+						}
+					}
+				});
+			};
+
+			// Run once on initial page load so hidden checkboxes are always disabled/unchecked.
+			syncRagPostList();
+
+			Array.prototype.forEach.call(ragTypeBoxes, function (box) {
+				box.addEventListener('change', syncRagPostList);
+			});
+		}
+
+		var syncBtn = document.getElementById('ailgc-sync-rag');
+		var syncResult = document.getElementById('ailgc-sync-rag-result');
+
+		if (syncBtn && syncResult) {
+			syncBtn.addEventListener('click', function () {
+				var ajaxUrl = config.ajaxUrl || window.ajaxurl;
+
+				if (!ajaxUrl) {
+					setWebhookResult(syncResult, 'AJAX URL is missing.', 'error');
+					return;
+				}
+
+				syncBtn.disabled = true;
+				setWebhookResult(syncResult, 'Syncing knowledge base...', 'pending');
+
+				var body = new URLSearchParams();
+				body.append('action', 'ailgc_sync_rag');
+				body.append('nonce', syncBtn.getAttribute('data-nonce') || '');
+
+				fetch(ajaxUrl, {
+					method: 'POST',
+					credentials: 'same-origin',
+					headers: {
+						'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
+					},
+					body: body.toString()
+				}).then(function (response) {
+					return response.json().then(function (payload) {
+						if (!response.ok || !payload || !payload.success) {
+							var errorMessage = payload && payload.data && payload.data.message
+								? payload.data.message
+								: 'Sync failed.';
+
+							throw new Error(errorMessage);
+						}
+
+						return payload;
+					});
+				}).then(function (payload) {
+					var successMessage = payload && payload.data && payload.data.message
+						? payload.data.message
+						: 'Knowledge base synced.';
+
+					setWebhookResult(syncResult, successMessage, 'success');
+				}, function (error) {
+					setWebhookResult(syncResult, error && error.message ? error.message : 'Sync failed.', 'error');
+				}).then(function () {
+					syncBtn.disabled = false;
+				}, function () {
+					syncBtn.disabled = false;
+				});
+			});
+		}
+
 		var toggles = document.querySelectorAll('.ailgc-toggle-secret');
 
 		Array.prototype.forEach.call(toggles, function (toggle) {

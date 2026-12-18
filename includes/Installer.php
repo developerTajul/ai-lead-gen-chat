@@ -5,8 +5,8 @@ namespace AILGC;
 /**
  * Installer class.
  *
- * Manages default options, plugin version, and chat session memory tables.
- * Captured leads continue to be dispatched exclusively to the external CRM webhook.
+ * Manages default options, plugin version, chat session memory tables,
+ * and the Multi-Source MySQL knowledge chunks table for RAG.
  */
 class Installer {
 
@@ -15,7 +15,7 @@ class Installer {
 	 *
 	 * @var string
 	 */
-	const DB_VERSION = '1.0.0';
+	const DB_VERSION = '1.2.0';
 
 	/**
 	 * Run the installer.
@@ -50,7 +50,7 @@ class Installer {
 	}
 
 	/**
-	 * Create custom tables for server-side session memory using dbDelta().
+	 * Create or upgrade custom tables using dbDelta().
 	 *
 	 * @return void
 	 */
@@ -62,6 +62,7 @@ class Installer {
 		$charset_collate = $wpdb->get_charset_collate();
 		$sessions_table  = $wpdb->prefix . 'ailgc_sessions';
 		$messages_table  = $wpdb->prefix . 'ailgc_messages';
+		$knowledge_table = $wpdb->prefix . 'ailgc_knowledge_chunks';
 
 		$sql_sessions = "CREATE TABLE {$sessions_table} (
 			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
@@ -89,8 +90,24 @@ class Installer {
 			KEY ailgc_messages_sid_id (session_id, id)
 		) {$charset_collate};";
 
+		$sql_knowledge = "CREATE TABLE {$knowledge_table} (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			post_id bigint(20) unsigned NOT NULL DEFAULT 0,
+			source_type varchar(20) NOT NULL DEFAULT 'post',
+			source_key varchar(100) NOT NULL DEFAULT '',
+			chunk_index int(10) unsigned NOT NULL DEFAULT 0,
+			chunk_text longtext NOT NULL,
+			embedding_json longtext NOT NULL,
+			updated_at datetime NOT NULL,
+			PRIMARY KEY  (id),
+			KEY ailgc_knowledge_post (post_id),
+			KEY ailgc_knowledge_source (source_type, source_key),
+			KEY ailgc_knowledge_updated (updated_at)
+		) {$charset_collate};";
+
 		dbDelta( $sql_sessions );
 		dbDelta( $sql_messages );
+		dbDelta( $sql_knowledge );
 
 		update_option( 'ailgc_db_version', self::DB_VERSION );
 	}

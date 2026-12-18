@@ -9,11 +9,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-$ailgc_options     = ailgc_get_options();
-$ailgc_api_key     = isset( $ailgc_options['api_key'] ) && is_scalar( $ailgc_options['api_key'] ) ? (string) $ailgc_options['api_key'] : '';
-$ailgc_webhook_url = isset( $ailgc_options['webhook_url'] ) && is_scalar( $ailgc_options['webhook_url'] ) ? (string) $ailgc_options['webhook_url'] : '';
-$ailgc_has_api_key = '' !== trim( $ailgc_api_key );
-$ailgc_has_webhook = '' !== trim( $ailgc_webhook_url );
+$ailgc_options       = ailgc_get_options();
+$ailgc_api_key       = isset( $ailgc_options['api_key'] ) && is_scalar( $ailgc_options['api_key'] ) ? (string) $ailgc_options['api_key'] : '';
+$ailgc_webhook_url   = isset( $ailgc_options['webhook_url'] ) && is_scalar( $ailgc_options['webhook_url'] ) ? (string) $ailgc_options['webhook_url'] : '';
+$ailgc_has_api_key   = '' !== trim( $ailgc_api_key );
+$ailgc_has_webhook   = '' !== trim( $ailgc_webhook_url );
 $ailgc_dashboard_url = add_query_arg( 'page', 'ailgc', admin_url( 'admin.php' ) );
 $ailgc_ready         = $ailgc_has_api_key && $ailgc_has_webhook;
 $ailgc_ready_label   = $ailgc_ready ? __( 'Ready', 'ai-lead-gen-chat' ) : __( 'Setup Incomplete', 'ai-lead-gen-chat' );
@@ -28,6 +28,10 @@ $ailgc_tabs = [
 		'label'    => __( 'Chat Widget', 'ai-lead-gen-chat' ),
 		'sections' => [ 'ailgc_widget' ],
 	],
+	'rag'    => [
+		'label'    => __( 'Knowledge Base', 'ai-lead-gen-chat' ),
+		'sections' => [ 'ailgc_rag' ],
+	],
 	'crm'    => [
 		'label'    => __( 'CRM & Security', 'ai-lead-gen-chat' ),
 		'sections' => [ 'ailgc_leads', 'ailgc_rate_limit' ],
@@ -38,16 +42,6 @@ $ailgc_sections = isset( $GLOBALS['wp_settings_sections']['ailgc-settings'] ) &&
 	? $GLOBALS['wp_settings_sections']['ailgc-settings']
 	: [];
 
-/**
- * Render one registered settings section inside its tab panel.
- *
- * The section callback supplies the description while do_settings_fields()
- * keeps every field inside the single options.php form.
- *
- * @param string $section_id Settings section ID.
- *
- * @return void
- */
 $ailgc_render_section = static function ( $section_id ) use ( $ailgc_sections ) {
 	if ( empty( $ailgc_sections[ $section_id ] ) || ! is_array( $ailgc_sections[ $section_id ] ) ) {
 		return;
@@ -80,7 +74,7 @@ $ailgc_render_section = static function ( $section_id ) use ( $ailgc_sections ) 
 				<span class="ailgc-status-pill <?php echo esc_attr( $ailgc_ready_class ); ?>"><?php echo esc_html( $ailgc_ready_label ); ?></span>
 			</div>
 			<p class="ailgc-settings-intro">
-				<?php esc_html_e( 'Configure the AI chat experience and the external Lead CRM webhook. Captured leads are never stored in local CRM tables.', 'ai-lead-gen-chat' ); ?>
+				<?php esc_html_e( 'Configure the AI chat experience, RAG knowledge base, and external Lead CRM webhook. Captured leads are never stored in local CRM tables.', 'ai-lead-gen-chat' ); ?>
 			</p>
 		</div>
 		<div class="ailgc-page-header__actions">
@@ -155,17 +149,17 @@ $ailgc_render_section = static function ( $section_id ) use ( $ailgc_sections ) 
 							printf(
 								/* translators: %s: prompt placeholder. */
 								esc_html__( 'Use %s in the system prompt to insert the current site name.', 'ai-lead-gen-chat' ),
-								'<code>' . esc_html( '{site_name}' ) . '</code>' // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Fixed safe markup.
+								'<code>' . esc_html( '{site_name}' ) . '</code>'
 							);
 							?>
 						</li>
-						<li><?php esc_html_e( 'The live webhook test and anonymous usage counters are on the Dashboard.', 'ai-lead-gen-chat' ); ?></li>
+						<li><?php esc_html_e( 'Save your Knowledge Base selections before clicking Sync Knowledge Base Now.', 'ai-lead-gen-chat' ); ?></li>
 					</ul>
 				</section>
 
 				<section class="card ailgc-side-card ailgc-save-card">
 					<h2><?php esc_html_e( 'Save Changes', 'ai-lead-gen-chat' ); ?></h2>
-					<p><?php esc_html_e( 'All three tabs submit together. Unsaved edits stay in place while you switch tabs.', 'ai-lead-gen-chat' ); ?></p>
+					<p><?php esc_html_e( 'All four tabs submit together. Unsaved edits stay in place while you switch tabs.', 'ai-lead-gen-chat' ); ?></p>
 					<?php submit_button( __( 'Save Changes', 'ai-lead-gen-chat' ), 'primary', 'submit', false ); ?>
 					<p class="ailgc-save-note"><?php esc_html_e( 'Your current tab is restored after saving.', 'ai-lead-gen-chat' ); ?></p>
 				</section>

@@ -5,7 +5,7 @@ namespace AILGC\Api;
 use WP_Error;
 
 /**
- * OpenAI-compatible chat completions client with SSE streaming support.
+ * OpenAI-compatible chat completions client with SSE streaming and embeddings support.
  */
 class LLM_Client {
 
@@ -15,6 +15,13 @@ class LLM_Client {
 	 * @var string
 	 */
 	const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
+
+	/**
+	 * Default embedding model.
+	 *
+	 * @var string
+	 */
+	const DEFAULT_EMBEDDING_MODEL = 'text-embedding-3-small';
 
 	/**
 	 * Send a standard (non-streaming) chat completion request.
@@ -160,6 +167,80 @@ class LLM_Client {
 	}
 
 	/**
+	 * Generate a numeric embedding vector for a given text.
+	 *
+	 * @param string $text Input text to embed.
+	 * @param array  $args Optional overrides ('model', 'base_url', 'timeout').
+	 *
+	 * @return array|WP_Error Numeric vector array on success.
+	 */
+	public function create_embedding( string $text, array $args = [] ) {
+		$options = ailgc_get_options();
+		$api_key = isset( $options['api_key'] ) && is_scalar( $options['api_key'] ) ? trim( (string) $options['api_key'] ) : '';
+
+		if ( '' === $api_key ) {
+			return new WP_Error( 'ailgc_missing_api_key', __( 'The AI API key is not configured.', 'ai-lead-gen-chat' ), [ 'status' => 503 ] );
+		}
+
+		$clean_text = trim( $text );
+		if ( '' === $clean_text ) {
+			return new WP_Error( 'ailgc_empty_embedding_input', __( 'Cannot create embedding for empty text.', 'ai-lead-gen-chat' ), [ 'status' => 400 ] );
+		}
+
+		$base_url = isset( $args['base_url'] ) ? (string) $args['base_url'] : (string) ( $options['api_base_url'] ?? self::DEFAULT_BASE_URL );
+		$endpoint = $this->get_embeddings_endpoint( $base_url );
+		$model    = ! empty( $args['model'] ) && is_scalar( $args['model'] )
+			? sanitize_text_field( (string) $args['model'] )
+			: (string) apply_filters( 'ailgc_embedding_model', self::DEFAULT_EMBEDDING_MODEL );
+
+		$body = [
+			'model' => $model,
+			'input' => $clean_text,
+		];
+
+		$encoded = wp_json_encode( $body );
+		if ( false === $encoded ) {
+			return new WP_Error( 'ailgc_embedding_encoding_failed', __( 'The embedding request could not be encoded.', 'ai-lead-gen-chat' ), [ 'status' => 500 ] );
+		}
+
+		$response = wp_remote_post(
+			$endpoint,
+			[
+				'timeout' => isset( $args['timeout'] ) ? max( 5, (int) $args['timeout'] ) : 20,
+				'headers' => [
+					'Authorization' => 'Bearer ' . $api_key,
+					'Content-Type'  => 'application/json; charset=utf-8',
+					'Accept'        => 'application/json',
+					'User-Agent'    => 'AI-Lead-Gen-Chat/' . ( defined( 'AILGC_VERSION' ) ? AILGC_VERSION : '1.0.0' ),
+				],
+				'body'    => $encoded,
+			]
+		);
+
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		$status_code = (int) wp_remote_retrieve_response_code( $response );
+		$decoded     = json_decode( wp_remote_retrieve_body( $response ), true );
+
+		if ( $status_code < 200 || $status_code >= 300 ) {
+			$msg = is_array( $decoded ) && isset( $decoded['error']['message'] )
+				? sanitize_text_field( (string) $decoded['error']['message'] )
+				: sprintf( __( 'The embedding API returned HTTP %d.', 'ai-lead-gen-chat' ), $status_code );
+
+			return new WP_Error( 'ailgc_embedding_failed', $msg, [ 'status' => 502 ] );
+		}
+
+		$vector = $decoded['data'][0]['embedding'] ?? null;
+		if ( ! is_array( $vector ) || empty( $vector ) ) {
+			return new WP_Error( 'ailgc_embedding_invalid', __( 'The embedding API returned an unexpected response.', 'ai-lead-gen-chat' ), [ 'status' => 502 ] );
+		}
+
+		return $vector;
+	}
+
+	/**
 	 * Stream a chat completion request using cURL and invoke $on_token for each text chunk.
 	 *
 	 * @param array    $messages OpenAI-compatible message list.
@@ -177,7 +258,6 @@ class LLM_Client {
 		}
 
 		if ( ! function_exists( 'curl_init' ) ) {
-			// Fallback to non-streaming if cURL is unavailable.
 			$res = $this->chat( $messages, $args );
 			if ( is_wp_error( $res ) ) {
 				return $res;
@@ -307,6 +387,35 @@ class LLM_Client {
 		}
 
 		return (string) apply_filters( 'ailgc_llm_endpoint', $base_url );
+	}
+
+	/**
+	 * Build the embeddings endpoint from a base URL.
+	 *
+	 * @param string $base_url API base URL.
+	 *
+	 * @return string
+	 */
+	public function get_embeddings_endpoint( $base_url = '' ) {
+		$base_url = is_scalar( $base_url ) ? trim( (string) $base_url ) : '';
+
+		if ( '' === $base_url ) {
+			$base_url = self::DEFAULT_BASE_URL;
+		}
+
+		$base_url = esc_url_raw( $base_url, [ 'http', 'https' ] );
+		if ( '' === $base_url ) {
+			$base_url = self::DEFAULT_BASE_URL;
+		}
+
+		$base_url = (string) preg_replace( '/[?#].*$/', '', $base_url );
+		$base_url = (string) preg_replace( '#/chat/completions/?$#i', '', $base_url );
+
+		if ( ! preg_match( '#/embeddings/?$#i', $base_url ) ) {
+			$base_url = trailingslashit( $base_url ) . 'embeddings';
+		}
+
+		return (string) apply_filters( 'ailgc_embeddings_endpoint', $base_url );
 	}
 
 	/**
